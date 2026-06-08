@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>当图形生成自己</title>
+  </head>
+  <body>
+    <main class="hero">
+      <canvas id="spark-canvas" class="spark-canvas" aria-hidden="true"></canvas>
+      <section class="hero-copy" aria-labelledby="hero-title">
+        <p class="eyebrow">Canvas Study 01</p>
+        <h1 id="hero-title">当图形生成自己</h1>
+        <p class="dek">用格子生长、火花游走和递归镜头，复刻官网首屏的程序化动效。</p>
+      </section>
+      <button
+        id="panel-toggle"
+        class="panel-toggle debug-ui"
+        type="button"
+        aria-controls="control-panel"
+        aria-expanded="false"
+      >
+        参数
+      </button>
+      <aside id="control-panel" class="control-panel debug-ui" aria-label="调试参数" hidden>
+        <div class="panel-header">
+          <div>
+            <p class="panel-kicker">调试面板</p>
+            <h2>动画参数</h2>
+          </div>
+          <div class="panel-actions">
+            <button id="reset-settings" class="text-button" type="button">重置</button>
+            <button id="panel-close" class="text-button" type="button">收起</button>
+          </div>
+        </div>
+
+        <label class="file-control">
+          <span>上传 Logo</span>
+          <input id="logo-upload" type="file" accept="image/*,.svg" />
+        </label>
+        <p id="mask-status" class="status-text">当前形状：Hero Spark</p>
+
+        <div class="control-row">
+          <label for="speed">速度</label>
+          <output id="speed-value" for="speed">1.0x</output>
+          <input id="speed" type="range" min="0.4" max="2.5" step="0.1" value="1" />
+        </div>
+        <div class="control-row">
+          <label for="scale">尺寸</label>
+          <output id="scale-value" for="scale">100%</output>
+          <input id="scale" type="range" min="0.65" max="1.35" step="0.05" value="1" />
+        </div>
+        <div class="control-row">
+          <label for="position-x">横向</label>
+          <output id="position-x-value" for="position-x">66%</output>
+          <input id="position-x" type="range" min="42" max="86" step="1" value="66" />
+        </div>
+        <div class="control-row">
+          <label for="position-y">纵向</label>
+          <output id="position-y-value" for="position-y">50%</output>
+          <input id="position-y" type="range" min="34" max="72" step="1" value="50" />
+        </div>
+        <div class="control-row">
+          <label for="density">火花密度</label>
+          <output id="density-value" for="density">100%</output>
+          <input id="density" type="range" min="0.35" max="2" step="0.05" value="1" />
+        </div>
+        <div class="control-row">
+          <label for="cell-fill">格子填充</label>
+          <output id="cell-fill-value" for="cell-fill">78%</output>
+          <input id="cell-fill" type="range" min="0.55" max="0.92" step="0.01" value="0.78" />
+        </div>
+        <div class="control-row">
+          <label for="dot-alpha">点阵强度</label>
+          <output id="dot-alpha-value" for="dot-alpha">100%</output>
+          <input id="dot-alpha" type="range" min="0" max="1.6" step="0.05" value="1" />
+        </div>
+        <div class="control-row">
+          <label for="camera-depth">镜头强度</label>
+          <output id="camera-depth-value" for="camera-depth">55%</output>
+          <input id="camera-depth" type="range" min="0" max="1" step="0.05" value="0.55" />
+        </div>
+        <div class="control-row">
+          <label for="threshold">Logo 阈值</label>
+          <output id="threshold-value" for="threshold">34%</output>
+          <input id="threshold" type="range" min="0.05" max="0.85" step="0.01" value="0.34" />
+        </div>
+
+        <label class="toggle-control">
+          <input id="dot-grid" type="checkbox" checked />
+          <span>显示点阵</span>
+        </label>
+        <label class="toggle-control">
+          <input id="auto-loop" type="checkbox" checked />
+          <span>自动循环</span>
+        </label>
+        <label class="toggle-control">
+          <input id="camera-motion" type="checkbox" checked />
+          <span>视角变换</span>
+        </label>
+        <button id="reset-mask" class="secondary-button" type="button">恢复测试形状</button>
+      </aside>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
