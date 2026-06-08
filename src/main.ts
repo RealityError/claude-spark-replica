@@ -14,6 +14,7 @@ const ZOOM_READY_EPSILON = 0.018;
 const ZOOM_VELOCITY_EPSILON = 0.025;
 const LOOP_PAUSE_MS = 220;
 const LOOP_MAX_WAIT_MS = 900;
+const CYCLE_CROSSFADE_MS = 260;
 
 const CLAY_COLORS = ["#d97757", "#e08b6e", "#dd8263", "#e29478", "#d17a60", "#e6a085"];
 const SOLID_COLORS = ["#ce6c4c", "#c9694c", "#d17052", "#cb6b4e", "#d77a5d"];
@@ -711,6 +712,8 @@ class CellularSpark {
   private tileSprites: TileSprite[] = [];
   private cellLookup = new Map<number, Cell>();
   private tintedCellCache = new Map<string, HTMLCanvasElement>();
+  private transitionCanvas: HTMLCanvasElement | null = null;
+  private transitionStartedAt = 0;
   private geometry: Geometry = {
     width: 0,
     height: 0,
@@ -771,6 +774,8 @@ class CellularSpark {
     this.zoomPosition = 0;
     this.zoomVelocity = 0;
     this.lastFrameTime = now;
+    this.transitionCanvas = null;
+    this.transitionStartedAt = 0;
     if (this.reducedMotion) {
       this.drawStatic();
       return;
@@ -1010,14 +1015,14 @@ class CellularSpark {
     return texture;
   }
 
-  private createSimulation(now: number, cycle: number): Simulation {
+  private createSimulation(now: number, cycle: number, instantAgents = false): Simulation {
     return {
       cells: new Map(),
       agents: this.growthSeeds.map((seed) => ({
         index: seed,
         previousIndex: seed,
         since: now,
-        bornAt: now,
+        bornAt: instantAgents ? now - DEFAULT_AGENT_FADE_MS / this.settings.speed : now,
         dieAt: 0,
       })),
       lastTick: now,
@@ -1096,6 +1101,7 @@ class CellularSpark {
       (this.isZoomSettled() || doneAge > maxWait)
     ) {
       this.snapZoomToTarget();
+      this.captureTransitionFrame(time);
       this.advanceCycle(time);
       return;
     }
@@ -1165,7 +1171,7 @@ class CellularSpark {
       this.zoomPosition -= shift * unit;
     }
     this.rng = mulberry32((0xc1a0de + Math.floor(time) + nextCycle * 9011) >>> 0);
-    this.simulation = this.createSimulation(time, nextCycle);
+    this.simulation = this.createSimulation(time, nextCycle, true);
   }
 
   private updateRecursiveLens(time: number) {
@@ -1202,6 +1208,17 @@ class CellularSpark {
   private snapZoomToTarget() {
     this.zoomPosition = this.getZoomTarget();
     this.zoomVelocity = 0;
+  }
+
+  private captureTransitionFrame(time: number) {
+    const { width, height, ratio } = this.geometry;
+    if (!width || !height) return;
+    const canvas = createCanvas(Math.max(1, Math.round(width * ratio)), Math.max(1, Math.round(height * ratio)));
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.drawImage(this.canvas, 0, 0);
+    this.transitionCanvas = canvas;
+    this.transitionStartedAt = time;
   }
 
   private spawnAgents(tickTime: number, occupied: Set<number>) {
@@ -1265,6 +1282,20 @@ class CellularSpark {
     }
     this.drawCells(time);
     this.drawAgents(time);
+    this.drawTransition(time);
+  }
+
+  private drawTransition(time: number) {
+    if (!this.transitionCanvas) return;
+    const progress = clamp((time - this.transitionStartedAt) / CYCLE_CROSSFADE_MS);
+    const alpha = Math.pow(1 - progress, 2);
+    if (alpha <= 0.01) {
+      this.transitionCanvas = null;
+      return;
+    }
+    this.context.globalAlpha = alpha;
+    this.context.drawImage(this.transitionCanvas, 0, 0, this.geometry.width, this.geometry.height);
+    this.context.globalAlpha = 1;
   }
 
   private updateRenderScale() {
