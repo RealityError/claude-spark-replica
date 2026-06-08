@@ -12,6 +12,8 @@ const SPRITE_SIZE = 608;
 const MASK_SAMPLE_SIZE = 152;
 const ZOOM_READY_EPSILON = 0.018;
 const ZOOM_VELOCITY_EPSILON = 0.025;
+const LOOP_PAUSE_MS = 220;
+const LOOP_MAX_WAIT_MS = 900;
 
 const CLAY_COLORS = ["#d97757", "#e08b6e", "#dd8263", "#e29478", "#d17a60", "#e6a085"];
 const SOLID_COLORS = ["#ce6c4c", "#c9694c", "#d17052", "#cb6b4e", "#d77a5d"];
@@ -1083,14 +1085,17 @@ class CellularSpark {
   private advance(time: number) {
     const simulation = this.simulation;
     const stepMs = DEFAULT_STEP_MS / this.settings.speed;
-    const loopPause = 650 / this.settings.speed;
+    const loopPause = LOOP_PAUSE_MS / this.settings.speed;
+    const maxWait = LOOP_MAX_WAIT_MS / this.settings.speed;
+    const doneAge = simulation.doneAt ? time - simulation.doneAt : 0;
 
     if (
       simulation.doneAt &&
-      time - simulation.doneAt > loopPause &&
+      doneAge > loopPause &&
       this.settings.cameraMotion &&
-      this.isZoomSettled()
+      (this.isZoomSettled() || doneAge > maxWait)
     ) {
+      this.snapZoomToTarget();
       this.advanceCycle(time);
       return;
     }
@@ -1098,7 +1103,7 @@ class CellularSpark {
     if (
       simulation.doneAt &&
       this.settings.autoLoop &&
-      time - simulation.doneAt > loopPause &&
+      doneAge > loopPause &&
       !this.settings.cameraMotion
     ) {
       this.restart();
@@ -1168,8 +1173,8 @@ class CellularSpark {
     const deltaMs = Math.min(50, Math.max(0, time - (this.lastFrameTime || time)));
     this.lastFrameTime = time;
     const step = deltaMs / 1000;
-    const stiffness = 4.9 * this.settings.cameraDepth;
-    const damping = 4.6;
+    const stiffness = 6.2 * this.settings.cameraDepth;
+    const damping = 5.4;
     const acceleration = stiffness * (target - this.zoomPosition) - damping * this.zoomVelocity;
     this.zoomVelocity += acceleration * step;
     this.zoomPosition += this.zoomVelocity * step;
@@ -1192,6 +1197,11 @@ class CellularSpark {
       Math.abs(target - this.zoomPosition) < ZOOM_READY_EPSILON &&
       Math.abs(this.zoomVelocity) < ZOOM_VELOCITY_EPSILON
     );
+  }
+
+  private snapZoomToTarget() {
+    this.zoomPosition = this.getZoomTarget();
+    this.zoomVelocity = 0;
   }
 
   private spawnAgents(tickTime: number, occupied: Set<number>) {
