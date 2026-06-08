@@ -10,6 +10,8 @@ const DEFAULT_AGENT_FADE_MS = 350;
 const REBASE_RECURSIVE_LAYER = 18;
 const SPRITE_SIZE = 608;
 const MASK_SAMPLE_SIZE = 152;
+const ZOOM_READY_EPSILON = 0.018;
+const ZOOM_VELOCITY_EPSILON = 0.025;
 
 const CLAY_COLORS = ["#d97757", "#e08b6e", "#dd8263", "#e29478", "#d17a60", "#e6a085"];
 const SOLID_COLORS = ["#ce6c4c", "#c9694c", "#d17052", "#cb6b4e", "#d77a5d"];
@@ -21,6 +23,7 @@ const CAPYBARA_PIXEL_PALETTE: Record<string, string> = {
   N: "#765842",
   E: "#171716",
 };
+const TINTED_CELL_CACHE = new Map<string, HTMLCanvasElement>();
 
 type Cell = {
   x: number;
@@ -121,6 +124,10 @@ function easeOutCubic(value: number) {
 function easeInOut(value: number) {
   const t = clamp(value);
   return t * t * (3 - 2 * t);
+}
+
+function zoomSpan(cellFill: number) {
+  return Math.log(GRID / cellFill);
 }
 
 function roundRect(
@@ -482,6 +489,10 @@ function drawSolidCell(seed: number) {
 }
 
 function drawTintedCell(color: string, seed: number) {
+  const cacheKey = `${color}:${seed}`;
+  const cached = TINTED_CELL_CACHE.get(cacheKey);
+  if (cached) return cached;
+
   const rng = mulberry32(seed * 9239 + 73037);
   const canvas = createCanvas(160);
   const context = canvas.getContext("2d");
@@ -515,6 +526,7 @@ function drawTintedCell(color: string, seed: number) {
   roundRect(context, 10, 10, 140, 140, 31);
   context.stroke();
   context.globalAlpha = 1;
+  TINTED_CELL_CACHE.set(cacheKey, canvas);
   return canvas;
 }
 
@@ -632,7 +644,7 @@ function createGridSprite(
     const cell = order[i];
     const textureIndex = Math.abs((cell.x * 13 + cell.y * 29 + seed) % textures.length);
     const color = colorByIndex?.get(cell.index);
-    const texture = color ? drawTintedCell(color, seed + cell.index * 17) : textures[textureIndex];
+    const texture = color ? drawTintedCell(color, cell.index) : textures[textureIndex];
     context.drawImage(
       texture,
       cell.x * pitch + offset,
@@ -839,12 +851,16 @@ class CellularSpark {
     components.sort((a, b) => b.length - a.length);
     if (this.presetKind === "capybara") {
       const component = components[0] ?? [];
+      const centerIndex = CENTER * GRID + CENTER;
+      if (component.includes(centerIndex)) {
+        return [centerIndex];
+      }
       let best = component[0];
       let bestScore = Infinity;
       for (const index of component) {
         const x = index % GRID;
         const y = Math.floor(index / GRID);
-        const score = Math.hypot(x - 9, y - 10);
+        const score = Math.hypot(x - CENTER, y - CENTER);
         if (score < bestScore) {
           bestScore = score;
           best = index;
@@ -911,15 +927,15 @@ class CellularSpark {
         .filter((cell) => cell.color)
         .map((cell) => [cell.index, cell.color as string]),
     );
+    const motifOrder = [...this.cells].sort((a, b) => a.distance - b.distance || a.index - b.index);
     return Array.from({ length: 8 }, (_, index) => {
       const seed = index + 1;
-      const order = createGridOrder(seed);
       return {
         full: createMipMaps(
           createGridSprite(
             SPRITE_SIZE,
-            order,
-            GRID * GRID,
+            motifOrder,
+            motifOrder.length,
             seed,
             this.cellTextures,
             this.settings.cellFill,
@@ -929,8 +945,8 @@ class CellularSpark {
         flip: Array.from({ length: 8 }, (_, frame) =>
           createGridSprite(
             152,
-            order,
-            Math.ceil(((frame + 1) / 8) * GRID * GRID),
+            motifOrder,
+            Math.ceil(((frame + 1) / 8) * motifOrder.length),
             seed,
             this.cellTextures,
             this.settings.cellFill,
@@ -965,7 +981,7 @@ class CellularSpark {
     const offset = (pitch - size) / 2;
     for (const cell of cells) {
       const texture = cell.color
-        ? this.getTintedCell(cell.color, cell.index + 400)
+        ? this.getTintedCell(cell.color, cell.index)
         : this.cellTextures[cell.index % this.cellTextures.length];
       context.drawImage(
         texture,
@@ -1069,7 +1085,12 @@ class CellularSpark {
     const stepMs = DEFAULT_STEP_MS / this.settings.speed;
     const loopPause = 650 / this.settings.speed;
 
-    if (simulation.doneAt && time - simulation.doneAt > loopPause && this.settings.cameraMotion) {
+    if (
+      simulation.doneAt &&
+      time - simulation.doneAt > loopPause &&
+      this.settings.cameraMotion &&
+      this.isZoomSettled()
+    ) {
       this.advanceCycle(time);
       return;
     }
@@ -1133,7 +1154,7 @@ class CellularSpark {
   private advanceCycle(time: number) {
     let nextCycle = this.simulation.cycle + 1;
     if (nextCycle >= REBASE_RECURSIVE_LAYER) {
-      const unit = Math.log(GRID / this.settings.cellFill);
+      const unit = zoomSpan(this.settings.cellFill);
       const shift = Math.floor(REBASE_RECURSIVE_LAYER / 2);
       nextCycle -= shift;
       this.zoomPosition -= shift * unit;
@@ -1161,8 +1182,16 @@ class CellularSpark {
   private getZoomTarget() {
     if (!this.settings.cameraMotion) return 0;
     const progress = this.simulation.cells.size / this.reachableCount;
-    const completed = this.simulation.doneAt ? 1 : -0.04 + 0.34 * progress;
-    return (this.simulation.cycle + completed) * Math.log(GRID / this.settings.cellFill);
+    const completed = this.simulation.doneAt ? 1 : 0.34 * progress;
+    return (this.simulation.cycle + completed) * zoomSpan(this.settings.cellFill);
+  }
+
+  private isZoomSettled() {
+    const target = this.getZoomTarget();
+    return (
+      Math.abs(target - this.zoomPosition) < ZOOM_READY_EPSILON &&
+      Math.abs(this.zoomVelocity) < ZOOM_VELOCITY_EPSILON
+    );
   }
 
   private spawnAgents(tickTime: number, occupied: Set<number>) {
@@ -1232,7 +1261,7 @@ class CellularSpark {
     const renderSize =
       this.geometry.baseSize *
       this.settings.scale *
-      Math.exp((this.simulation.cycle || 0) * Math.log(GRID / this.settings.cellFill) - this.zoomPosition);
+      Math.exp((this.simulation.cycle || 0) * zoomSpan(this.settings.cellFill) - this.zoomPosition);
     const pitch = (2 * renderSize) / GRID;
     this.geometry.renderSize = renderSize;
     this.geometry.pitch = pitch;
@@ -1300,7 +1329,7 @@ class CellularSpark {
       }
       if (solidAlpha > 0) {
         this.context.globalAlpha = solidAlpha;
-        this.drawSprite(color ? this.getTintedCell(color, index + 120) : spriteSet.solid, x, y, cellSize);
+        this.drawSprite(color ? this.getTintedCell(color, index) : spriteSet.solid, x, y, cellSize);
       }
       this.context.globalAlpha = 1;
     }
@@ -1308,7 +1337,7 @@ class CellularSpark {
 
   private drawAgents(time: number) {
     const { cellSize } = this.geometry;
-    const size = cellSize * (this.presetKind === "capybara" ? 0.62 : 1.3);
+    const size = cellSize;
     const moveMs = DEFAULT_MOVE_MS / this.settings.speed;
     const fadeMs = DEFAULT_AGENT_FADE_MS / this.settings.speed;
 
@@ -1320,7 +1349,7 @@ class CellularSpark {
       const y = fromY + (toY - fromY) * move;
       const bornAlpha = easeOutCubic((time - agent.bornAt) / fadeMs);
       const dieAlpha = agent.dieAt ? 1 - easeOutCubic((time - agent.dieAt) / fadeMs) : 1;
-      const alpha = clamp((this.presetKind === "capybara" ? 0.42 : 0.84) * bornAlpha * dieAlpha);
+      const alpha = clamp((this.presetKind === "capybara" ? 0.68 : 0.84) * bornAlpha * dieAlpha);
 
       if (alpha <= 0.01) continue;
       this.context.globalAlpha = alpha;
