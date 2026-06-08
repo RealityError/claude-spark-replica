@@ -3,20 +3,31 @@ import "./styles.css";
 const GRID = 19;
 const CENTER = 9;
 const DEFAULT_STEP_MS = 450;
-const DEFAULT_MOVE_MS = 540;
+const DEFAULT_MOVE_MS = 450;
 const DEFAULT_CELL_REVEAL_MS = 700;
-const DEFAULT_CELL_SOLID_MS = 2300;
+const DEFAULT_CELL_SOLID_MS = 1900;
 const DEFAULT_AGENT_FADE_MS = 350;
-const REBASE_RECURSIVE_LAYER = 4;
+const REBASE_RECURSIVE_LAYER = 18;
+const SPRITE_SIZE = 608;
+const MASK_SAMPLE_SIZE = 152;
 
 const CLAY_COLORS = ["#d97757", "#e08b6e", "#dd8263", "#e29478", "#d17a60", "#e6a085"];
 const SOLID_COLORS = ["#ce6c4c", "#c9694c", "#d17052", "#cb6b4e", "#d77a5d"];
+const CAPYBARA_PIXEL_PALETTE: Record<string, string> = {
+  B: "#d49a56",
+  L: "#e4ad68",
+  S: "#b97d43",
+  D: "#6f5037",
+  N: "#765842",
+  E: "#171716",
+};
 
 type Cell = {
   x: number;
   y: number;
   index: number;
   distance: number;
+  color?: string;
 };
 
 type Agent = {
@@ -25,6 +36,14 @@ type Agent = {
   since: number;
   bornAt: number;
   dieAt: number;
+};
+
+type MipMap = HTMLCanvasElement[];
+
+type TileSprite = {
+  full: MipMap;
+  flip: HTMLCanvasElement[];
+  solid: HTMLCanvasElement;
 };
 
 type Simulation = {
@@ -63,15 +82,17 @@ type SparkSettings = {
   cameraMotion: boolean;
 };
 
+type PresetKind = "capybara" | "uploaded";
+
 const DEFAULT_SETTINGS: SparkSettings = {
   speed: 1,
-  scale: 1.04,
-  positionX: 0.67,
-  positionY: 0.49,
+  scale: 1,
+  positionX: 0.66,
+  positionY: 0.5,
   density: 0.95,
-  cellFill: 0.78,
-  dotAlpha: 0.82,
-  cameraDepth: 0.72,
+  cellFill: 0.82,
+  dotAlpha: 0.86,
+  cameraDepth: 0.78,
   threshold: 0.34,
   showDots: true,
   autoLoop: true,
@@ -114,30 +135,31 @@ function roundRect(
   context.roundRect(x, y, width, height, radius);
 }
 
-function createCanvas(size: number) {
+function createCanvas(size: number, height = size) {
   const canvas = document.createElement("canvas");
   canvas.width = size;
-  canvas.height = size;
+  canvas.height = height;
   return canvas;
 }
 
-function rowsToCells(rows: string[]) {
+function rowsToCells(rows: string[], palette?: Record<string, string>) {
   const cells: Cell[] = [];
 
   rows.forEach((row, y) => {
     [...row.padEnd(GRID, ".").slice(0, GRID)].forEach((char, x) => {
-      if (char === "#") {
+      if (char !== ".") {
         cells.push({
           x,
           y,
           index: y * GRID + x,
           distance: Math.hypot(x - CENTER, y - CENTER),
+          color: palette?.[char],
         });
       }
     });
   });
 
-  return normalizeCells(cells);
+  return keepLargestComponent(cells);
 }
 
 function normalizeCells(cells: Cell[]) {
@@ -147,35 +169,99 @@ function normalizeCells(cells: Cell[]) {
       deduped.set(cell.index, {
         ...cell,
         distance: Math.hypot(cell.x - CENTER, cell.y - CENTER),
+        color: cell.color,
       });
     }
   }
   return [...deduped.values()].sort((a, b) => a.distance - b.distance || a.index - b.index);
 }
 
-function createHeroSparkMask() {
+function cellsFromMaskCanvas(canvas: HTMLCanvasElement, threshold = 0.18) {
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) return [];
+
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  const cellW = canvas.width / GRID;
+  const cellH = canvas.height / GRID;
+  const scoredCells: Array<Cell & { score: number }> = [];
+
+  for (let gridY = 0; gridY < GRID; gridY += 1) {
+    for (let gridX = 0; gridX < GRID; gridX += 1) {
+      let score = 0;
+      let samples = 0;
+      const startX = Math.floor(gridX * cellW);
+      const startY = Math.floor(gridY * cellH);
+      const endX = Math.floor((gridX + 1) * cellW);
+      const endY = Math.floor((gridY + 1) * cellH);
+
+      for (let y = startY; y < endY; y += 1) {
+        for (let x = startX; x < endX; x += 1) {
+          const alpha = pixels[(y * canvas.width + x) * 4 + 3] / 255;
+          score += alpha;
+          samples += 1;
+        }
+      }
+
+      const average = samples ? score / samples : 0;
+      scoredCells.push({
+        x: gridX,
+        y: gridY,
+        index: gridY * GRID + gridX,
+        distance: Math.hypot(gridX - CENTER, gridY - CENTER),
+        score: average,
+      });
+    }
+  }
+
+  let cells = scoredCells.filter((cell) => cell.score >= threshold);
+  if (cells.length < 10) {
+    cells = scoredCells
+      .filter((cell) => cell.score > 0.025)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 54);
+  }
+
+  return normalizeCells(cells);
+}
+
+function createPathMask(pathData: string) {
+  const canvas = createCanvas(MASK_SAMPLE_SIZE);
+  const context = canvas.getContext("2d");
+  if (!context) return canvas;
+
+  const padding = 9;
+  const scale = (MASK_SAMPLE_SIZE - padding * 2) / 100;
+  const matrix = new DOMMatrix().translate(padding, padding).scale(scale, scale);
+  const transformed = new Path2D();
+  transformed.addPath(new Path2D(pathData), matrix);
+
+  context.fillStyle = "#000";
+  context.fill(transformed);
+  return canvas;
+}
+
+function createCapybaraMask() {
   return rowsToCells([
     "...................",
-    ".............#.....",
-    "............###....",
-    "............###....",
-    "..........######...",
-    ".........#######...",
-    "........#########..",
-    "......############.",
-    ".....#############.",
-    "....##############.",
-    ".....############..",
-    "......###########..",
-    ".......########....",
-    ".....########......",
-    "....#######........",
-    "...######..........",
-    "..#####............",
-    "...###.............",
-    "....#..............",
+    ".....DD....DD......",
+    "....DBD...DBD......",
+    "...LBBBBBBBBBB.....",
+    "..LBBBBBBBBBBBB....",
+    ".LBBBBBBEBBBBBBB...",
+    ".BBBNNBBBBBBBBBBB..",
+    "BBNNNNNBBBSSBBBBB..",
+    "BNNNNNNBBSSSSBBBBB.",
+    "BNNNNNBBBBSSSBBBBB.",
+    ".BNNNBBBBBBSSBBBBB.",
+    ".BBBBBBBBBBBBBBBBB.",
+    "..BBBBBBBBBBBBBBBB.",
+    "..SBBBBBBBBBBBBBB..",
+    "...SBBBBBBBBBBBB...",
+    "...SBB..SBB..SBB...",
+    "..DDD...DDD..DDD...",
+    "..DD....DD...DD....",
     "...................",
-  ]);
+  ], CAPYBARA_PIXEL_PALETTE);
 }
 
 function buildNeighbors(cells: Cell[]) {
@@ -201,6 +287,58 @@ function buildNeighbors(cells: Cell[]) {
   }
 
   return neighbors;
+}
+
+function keepLargestComponent(cells: Cell[], minComponentSize = 2) {
+  const normalized = normalizeCells(cells);
+  const cellMap = new Map(normalized.map((cell) => [cell.index, cell]));
+  const valid = new Set(normalized.map((cell) => cell.index));
+  const visited = new Set<number>();
+  const components: Cell[][] = [];
+  const neighborIndexes = (index: number) => {
+    const x = index % GRID;
+    const y = Math.floor(index / GRID);
+    const result: number[] = [];
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        if (!dx && !dy) continue;
+        const nextX = x + dx;
+        const nextY = y + dy;
+        const next = nextY * GRID + nextX;
+        if (nextX >= 0 && nextY >= 0 && nextX < GRID && nextY < GRID && valid.has(next)) {
+          result.push(next);
+        }
+      }
+    }
+    return result;
+  };
+
+  for (const cell of normalized) {
+    if (visited.has(cell.index)) continue;
+    const component: Cell[] = [];
+    const queue = [cell.index];
+    visited.add(cell.index);
+
+    for (let head = 0; head < queue.length; head += 1) {
+      const index = queue[head];
+      const item = cellMap.get(index);
+      if (item) component.push(item);
+      for (const neighbor of neighborIndexes(index)) {
+        if (!visited.has(neighbor)) {
+          visited.add(neighbor);
+          queue.push(neighbor);
+        }
+      }
+    }
+
+    if (component.length >= minComponentSize) {
+      components.push(component);
+    }
+  }
+
+  if (!components.length) return normalized;
+  components.sort((a, b) => b.length - a.length);
+  return normalizeCells(components[0]);
 }
 
 function loadImageFromFile(file: File) {
@@ -343,60 +481,222 @@ function drawSolidCell(seed: number) {
   return canvas;
 }
 
-function drawPixelCell(seed: number, frame: number) {
-  const rng = mulberry32(seed * 6301 + frame * 191 + 83077);
+function drawTintedCell(color: string, seed: number) {
+  const rng = mulberry32(seed * 9239 + 73037);
   const canvas = createCanvas(160);
   const context = canvas.getContext("2d");
   if (!context) return canvas;
 
-  const progress = (frame + 1) / 8;
-  const pixels: Array<{ x: number; y: number; score: number }> = [];
+  roundRect(context, 10, 10, 140, 140, 31);
+  context.fillStyle = color;
+  context.fill();
+  context.save();
+  context.clip();
 
-  for (let y = 0; y < 12; y += 1) {
-    for (let x = 0; x < 12; x += 1) {
-      const dx = x - 5.5;
-      const dy = y - 5.5;
-      const score = Math.hypot(dx, dy) / 8 + rng() * 0.42;
-      pixels.push({ x, y, score });
+  context.globalAlpha = 0.16;
+  context.fillStyle = "#ffffff";
+  context.fillRect(16, 12, 80 + rng() * 28, 44 + rng() * 18);
+
+  context.globalAlpha = 0.13;
+  context.fillStyle = "#5b3925";
+  context.fillRect(30 + rng() * 16, 92 + rng() * 12, 104, 46);
+
+  context.globalAlpha = 0.055;
+  for (let i = 0; i < 130; i += 1) {
+    const speck = 1 + rng() * 2.2;
+    context.fillStyle = rng() > 0.5 ? "#fff1d2" : "#6f4429";
+    context.fillRect(160 * rng(), 160 * rng(), speck, speck);
+  }
+
+  context.restore();
+  context.globalAlpha = 0.12;
+  context.strokeStyle = "#6f4429";
+  context.lineWidth = 5;
+  roundRect(context, 10, 10, 140, 140, 31);
+  context.stroke();
+  context.globalAlpha = 1;
+  return canvas;
+}
+
+function createGridOrder(seed: number) {
+  const rng = mulberry32((0x9e3779b1 * seed) >>> 0);
+  const added = new Set<number>();
+  const frontier: Cell[] = [];
+  const cells: Cell[] = [];
+
+  const add = (x: number, y: number) => {
+    const index = y * GRID + x;
+    if (added.has(index)) return false;
+    added.add(index);
+    cells.push({ x, y, index, distance: Math.hypot(x - CENTER, y - CENTER) });
+    return true;
+  };
+
+  const addFrontier = (x: number, y: number) => {
+    for (const [dx, dy] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ]) {
+      const nextX = x + dx;
+      const nextY = y + dy;
+      const index = nextY * GRID + nextX;
+      if (nextX >= 0 && nextY >= 0 && nextX < GRID && nextY < GRID && !added.has(index)) {
+        frontier.push({
+          x: nextX,
+          y: nextY,
+          index,
+          distance: Math.hypot(nextX - CENTER, nextY - CENTER),
+        });
+      }
+    }
+  };
+
+  add(CENTER, CENTER);
+  for (let arm = 0; arm < 5 + Math.floor(rng() * 3); arm += 1) {
+    let x = CENTER;
+    let y = CENTER;
+    for (let step = 0; step < GRID * 2; step += 1) {
+      const options = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ].filter(([dx, dy]) => {
+        const nextX = x + dx;
+        const nextY = y + dy;
+        return (
+          nextX >= 0 &&
+          nextY >= 0 &&
+          nextX < GRID &&
+          nextY < GRID &&
+          !added.has(nextY * GRID + nextX)
+        );
+      });
+      if (!options.length) break;
+      let chosen = options[0];
+      let score = -Infinity;
+      for (const option of options) {
+        const nextX = x + option[0];
+        const nextY = y + option[1];
+        const optionScore = Math.hypot(nextX - CENTER, nextY - CENTER) + rng() * 1.15;
+        if (optionScore > score) {
+          score = optionScore;
+          chosen = option;
+        }
+      }
+      x += chosen[0];
+      y += chosen[1];
+      add(x, y);
+      if (x === 0 || y === 0 || x === GRID - 1 || y === GRID - 1) break;
     }
   }
 
-  pixels.sort((a, b) => a.score - b.score);
-  const count = Math.floor(pixels.length * easeInOut(progress));
-  context.globalAlpha = 0.82;
-  context.fillStyle = CLAY_COLORS[seed % CLAY_COLORS.length];
+  for (const cell of cells) {
+    addFrontier(cell.x, cell.y);
+  }
 
-  for (let i = 0; i < count; i += 1) {
-    const pixel = pixels[i];
-    const size = 9 + rng() * 4;
-    context.fillRect(17 + pixel.x * 10.6, 18 + pixel.y * 10.4, size, size);
+  while (cells.length < GRID * GRID && frontier.length) {
+    const picked = Math.floor(rng() * frontier.length);
+    const next = frontier[picked];
+    frontier[picked] = frontier[frontier.length - 1];
+    frontier.pop();
+    if (add(next.x, next.y)) {
+      addFrontier(next.x, next.y);
+    }
+  }
+
+  return cells;
+}
+
+function createGridSprite(
+  size: number,
+  order: Cell[],
+  count: number,
+  seed: number,
+  textures: HTMLCanvasElement[],
+  cellFill = 0.78,
+  colorByIndex?: Map<number, string>,
+) {
+  const canvas = createCanvas(size);
+  const context = canvas.getContext("2d");
+  if (!context) return canvas;
+
+  const pitch = size / GRID;
+  const tileSize = pitch * cellFill;
+  const offset = (pitch - tileSize) / 2;
+  const max = Math.min(count, order.length);
+
+  for (let i = 0; i < max; i += 1) {
+    const cell = order[i];
+    const textureIndex = Math.abs((cell.x * 13 + cell.y * 29 + seed) % textures.length);
+    const color = colorByIndex?.get(cell.index);
+    const texture = color ? drawTintedCell(color, seed + cell.index * 17) : textures[textureIndex];
+    context.drawImage(
+      texture,
+      cell.x * pitch + offset,
+      cell.y * pitch + offset,
+      tileSize,
+      tileSize,
+    );
   }
 
   context.globalCompositeOperation = "destination-in";
-  roundRect(context, 10, 10, 140, 140, 31);
   context.fillStyle = "#000";
+  roundRect(context, 0, 0, size, size, size * 0.18);
   context.fill();
   context.globalCompositeOperation = "source-over";
-
   return canvas;
+}
+
+function createMipMaps(source: HTMLCanvasElement): MipMap {
+  const levels: MipMap = [source];
+  let current = source;
+  while (current.width > 38) {
+    const nextSize = Math.max(19, Math.floor(current.width / 2));
+    const next = createCanvas(nextSize);
+    const context = next.getContext("2d");
+    if (!context) break;
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+    context.drawImage(current, 0, 0, nextSize, nextSize);
+    levels.push(next);
+    current = next;
+  }
+  return levels;
+}
+
+function pickMipMap(levels: MipMap, targetSize: number) {
+  if (!levels.length) return null;
+  let selected = levels[0];
+  for (const level of levels) {
+    selected = level;
+    if (level.width <= targetSize * 1.8) break;
+  }
+  return selected;
 }
 
 class CellularSpark {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
   private readonly cellTextures = Array.from({ length: 12 }, (_, index) => drawSolidCell(index + 1));
-  private readonly pixelTextures = Array.from({ length: 12 }, (_, index) =>
-    Array.from({ length: 8 }, (_, frame) => drawPixelCell(index + 1, frame)),
-  );
   private readonly resizeObserver: ResizeObserver;
   private readonly intersectionObserver: IntersectionObserver;
   private readonly reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   private settings: SparkSettings = { ...DEFAULT_SETTINGS };
-  private cells = createHeroSparkMask();
+  private presetKind: PresetKind = "capybara";
+  private cells = createCapybaraMask();
   private cellSet = new Set(this.cells.map((cell) => cell.index));
   private neighbors = buildNeighbors(this.cells);
+  private growthSeeds = this.computeGrowthSeeds();
+  private reachableCount = Math.max(1, this.computeReachableCount(this.growthSeeds));
   private startIndex = this.findStartIndex(this.cells);
-  private motifTexture = this.createMotifTexture(this.cells);
+  private motifTexture = createCanvas(SPRITE_SIZE);
+  private agentSprite: MipMap = [];
+  private tileSprites: TileSprite[] = [];
+  private cellLookup = new Map<number, Cell>();
+  private tintedCellCache = new Map<string, HTMLCanvasElement>();
   private geometry: Geometry = {
     width: 0,
     height: 0,
@@ -440,6 +740,7 @@ class CellularSpark {
       { threshold: 0.08 },
     );
 
+    this.rebuildShapeAssets();
     this.resize();
     this.resizeObserver.observe(this.canvas);
     this.intersectionObserver.observe(this.canvas);
@@ -471,25 +772,23 @@ class CellularSpark {
     const shouldRebuildMotif = typeof settings.cellFill === "number" && settings.cellFill !== this.settings.cellFill;
     this.settings = { ...this.settings, ...settings };
     if (shouldRebuildMotif) {
-      this.motifTexture = this.createMotifTexture(this.cells);
+      this.rebuildShapeAssets();
     }
     this.resize();
     this.render(performance.now());
   }
 
-  setMask(cells: Cell[]) {
+  setMask(cells: Cell[], presetKind: PresetKind = "uploaded") {
     const normalized = normalizeCells(cells);
     if (!normalized.length) return;
+    this.presetKind = presetKind;
     this.cells = normalized;
-    this.cellSet = new Set(this.cells.map((cell) => cell.index));
-    this.neighbors = buildNeighbors(this.cells);
-    this.startIndex = this.findStartIndex(this.cells);
-    this.motifTexture = this.createMotifTexture(this.cells);
+    this.rebuildShapeAssets();
     this.restart();
   }
 
   resetMask() {
-    this.setMask(createHeroSparkMask());
+    this.setMask(createCapybaraMask(), "capybara");
     return this.cells.length;
   }
 
@@ -499,7 +798,7 @@ class CellularSpark {
 
   async useLogo(file: File, threshold: number) {
     const cells = await createMaskFromImageFile(file, threshold);
-    this.setMask(cells);
+    this.setMask(cells, "uploaded");
     return cells.length;
   }
 
@@ -513,17 +812,163 @@ class CellularSpark {
     return cells[0]?.index ?? CENTER * GRID + CENTER;
   }
 
+  private computeGrowthSeeds() {
+    const visited = new Set<number>();
+    const components: number[][] = [];
+
+    for (const cell of this.cells) {
+      if (visited.has(cell.index)) continue;
+      const component: number[] = [];
+      const queue = [cell.index];
+      visited.add(cell.index);
+
+      for (let head = 0; head < queue.length; head += 1) {
+        const index = queue[head];
+        component.push(index);
+        for (const neighbor of this.neighbors.get(index) ?? []) {
+          if (!visited.has(neighbor)) {
+            visited.add(neighbor);
+            queue.push(neighbor);
+          }
+        }
+      }
+
+      components.push(component);
+    }
+
+    components.sort((a, b) => b.length - a.length);
+    if (this.presetKind === "capybara") {
+      const component = components[0] ?? [];
+      let best = component[0];
+      let bestScore = Infinity;
+      for (const index of component) {
+        const x = index % GRID;
+        const y = Math.floor(index / GRID);
+        const score = Math.hypot(x - 9, y - 10);
+        if (score < bestScore) {
+          bestScore = score;
+          best = index;
+        }
+      }
+      return typeof best === "number" ? [best] : [this.startIndex];
+    }
+
+    const anchors = [
+      { x: 8, y: 9 },
+      { x: 3, y: 8 },
+      { x: 13, y: 9 },
+      { x: 6, y: 15 },
+      { x: 12, y: 15 },
+    ];
+
+    return components.flatMap((component, componentIndex) => {
+      const localAnchors = componentIndex === 0 ? anchors : [{ x: CENTER, y: CENTER }];
+      const seeds: number[] = [];
+      for (const anchor of localAnchors) {
+        let best = component[0];
+        let bestScore = Infinity;
+        for (const index of component) {
+          const x = index % GRID;
+          const y = Math.floor(index / GRID);
+          const score = Math.hypot(x - anchor.x, y - anchor.y);
+          if (score < bestScore) {
+            bestScore = score;
+            best = index;
+          }
+        }
+        if (!seeds.includes(best)) seeds.push(best);
+      }
+      return seeds;
+    });
+  }
+
+  private computeReachableCount(seeds: number[]) {
+    const seen = new Set<number>();
+    const queue: number[] = [];
+
+    for (const seed of seeds) {
+      if (this.cellSet.has(seed) && !seen.has(seed)) {
+        seen.add(seed);
+        queue.push(seed);
+      }
+    }
+
+    for (let head = 0; head < queue.length; head += 1) {
+      for (const neighbor of this.neighbors.get(queue[head]) ?? []) {
+        if (!seen.has(neighbor)) {
+          seen.add(neighbor);
+          queue.push(neighbor);
+        }
+      }
+    }
+
+    return seen.size || this.cells.length || 1;
+  }
+
+  private createTileSprites(): TileSprite[] {
+    const colorByIndex = new Map(
+      this.cells
+        .filter((cell) => cell.color)
+        .map((cell) => [cell.index, cell.color as string]),
+    );
+    return Array.from({ length: 8 }, (_, index) => {
+      const seed = index + 1;
+      const order = createGridOrder(seed);
+      return {
+        full: createMipMaps(
+          createGridSprite(
+            SPRITE_SIZE,
+            order,
+            GRID * GRID,
+            seed,
+            this.cellTextures,
+            this.settings.cellFill,
+            colorByIndex,
+          ),
+        ),
+        flip: Array.from({ length: 8 }, (_, frame) =>
+          createGridSprite(
+            152,
+            order,
+            Math.ceil(((frame + 1) / 8) * GRID * GRID),
+            seed,
+            this.cellTextures,
+            this.settings.cellFill,
+            colorByIndex,
+          ),
+        ),
+        solid: drawSolidCell(seed + 60),
+      };
+    });
+  }
+
+  private rebuildShapeAssets() {
+    this.cellSet = new Set(this.cells.map((cell) => cell.index));
+    this.cellLookup = new Map(this.cells.map((cell) => [cell.index, cell]));
+    this.tintedCellCache = new Map();
+    this.neighbors = buildNeighbors(this.cells);
+    this.growthSeeds = this.computeGrowthSeeds();
+    this.reachableCount = Math.max(1, this.computeReachableCount(this.growthSeeds));
+    this.startIndex = this.findStartIndex(this.cells);
+    this.tileSprites = this.createTileSprites();
+    this.motifTexture = this.createMotifTexture(this.cells);
+    this.agentSprite = createMipMaps(this.motifTexture);
+  }
+
   private createMotifTexture(cells: Cell[]) {
-    const canvas = createCanvas(608);
+    const canvas = createCanvas(SPRITE_SIZE);
     const context = canvas.getContext("2d");
     if (!context) return canvas;
 
-    const pitch = 608 / GRID;
+    const pitch = SPRITE_SIZE / GRID;
     const size = pitch * this.settings.cellFill;
     const offset = (pitch - size) / 2;
     for (const cell of cells) {
+      const texture = cell.color
+        ? this.getTintedCell(cell.color, cell.index + 400)
+        : this.cellTextures[cell.index % this.cellTextures.length];
       context.drawImage(
-        this.cellTextures[cell.index % this.cellTextures.length],
+        texture,
         cell.x * pitch + offset,
         cell.y * pitch + offset,
         size,
@@ -532,24 +977,31 @@ class CellularSpark {
     }
     context.globalCompositeOperation = "destination-in";
     context.fillStyle = "#000";
-    roundRect(context, 0, 0, 608, 608, 96);
+    roundRect(context, 0, 0, SPRITE_SIZE, SPRITE_SIZE, SPRITE_SIZE * 0.18);
     context.fill();
     context.globalCompositeOperation = "source-over";
     return canvas;
   }
 
+  private getTintedCell(color: string, seed: number) {
+    const key = `${color}:${seed}`;
+    const cached = this.tintedCellCache.get(key);
+    if (cached) return cached;
+    const texture = drawTintedCell(color, seed);
+    this.tintedCellCache.set(key, texture);
+    return texture;
+  }
+
   private createSimulation(now: number, cycle: number): Simulation {
     return {
       cells: new Map(),
-      agents: [
-        {
-          index: this.startIndex,
-          previousIndex: this.startIndex,
-          since: now,
-          bornAt: now,
-          dieAt: 0,
-        },
-      ],
+      agents: this.growthSeeds.map((seed) => ({
+        index: seed,
+        previousIndex: seed,
+        since: now,
+        bornAt: now,
+        dieAt: 0,
+      })),
       lastTick: now,
       ticks: 0,
       doneAt: 0,
@@ -594,8 +1046,8 @@ class CellularSpark {
 
     const desktop = width >= 992;
     const baseSize = desktop
-      ? 0.64 * Math.min(width * 0.64, height)
-      : 0.61 * Math.min(width, height * 0.74);
+      ? 0.58 * Math.min(width * 0.6, height)
+      : 0.5 * Math.min(width * 0.92, height * 0.62);
     const renderSize = baseSize * this.settings.scale;
     const pitch = (2 * renderSize) / GRID;
 
@@ -672,7 +1124,7 @@ class CellularSpark {
       this.spawnAgents(tickTime, occupied);
 
       const liveCount = simulation.agents.filter((agent) => !agent.dieAt).length;
-      if (simulation.cells.size >= this.cells.length && liveCount === 0) {
+      if (simulation.cells.size >= this.reachableCount && liveCount === 0) {
         simulation.doneAt = tickTime;
       }
     }
@@ -682,8 +1134,9 @@ class CellularSpark {
     let nextCycle = this.simulation.cycle + 1;
     if (nextCycle >= REBASE_RECURSIVE_LAYER) {
       const unit = Math.log(GRID / this.settings.cellFill);
-      nextCycle -= 1;
-      this.zoomPosition -= unit;
+      const shift = Math.floor(REBASE_RECURSIVE_LAYER / 2);
+      nextCycle -= shift;
+      this.zoomPosition -= shift * unit;
     }
     this.rng = mulberry32((0xc1a0de + Math.floor(time) + nextCycle * 9011) >>> 0);
     this.simulation = this.createSimulation(time, nextCycle);
@@ -694,8 +1147,8 @@ class CellularSpark {
     const deltaMs = Math.min(50, Math.max(0, time - (this.lastFrameTime || time)));
     this.lastFrameTime = time;
     const step = deltaMs / 1000;
-    const stiffness = 9.5 * this.settings.cameraDepth;
-    const damping = 7.6;
+    const stiffness = 4.9 * this.settings.cameraDepth;
+    const damping = 4.6;
     const acceleration = stiffness * (target - this.zoomPosition) - damping * this.zoomVelocity;
     this.zoomVelocity += acceleration * step;
     this.zoomPosition += this.zoomVelocity * step;
@@ -707,20 +1160,18 @@ class CellularSpark {
 
   private getZoomTarget() {
     if (!this.settings.cameraMotion) return 0;
-    const progress = this.simulation.cells.size / Math.max(1, this.cells.length);
-    const completed = this.simulation.doneAt ? 0.92 : -0.04 + 0.26 * progress;
+    const progress = this.simulation.cells.size / this.reachableCount;
+    const completed = this.simulation.doneAt ? 1 : -0.04 + 0.34 * progress;
     return (this.simulation.cycle + completed) * Math.log(GRID / this.settings.cellFill);
   }
 
   private spawnAgents(tickTime: number, occupied: Set<number>) {
     const simulation = this.simulation;
     const liveCount = simulation.agents.filter((agent) => !agent.dieAt).length;
-    const progress = simulation.cells.size / this.cells.length;
-    const maxAgents = Math.round(26 * this.settings.density);
-    const target = Math.min(
-      maxAgents,
-      Math.max(1, Math.floor(2 + progress * 22 * this.settings.density + simulation.ticks / 6)),
-    );
+    const maxAgents = Math.round((this.presetKind === "capybara" ? 18 : 48) * this.settings.density);
+    const phaseCycle = simulation.cycle % 3;
+    const growthSpeed = (this.presetKind === "capybara" ? 5.4 : 7) / (1 + 0.25 * phaseCycle);
+    const target = Math.min(maxAgents, Math.max(this.growthSeeds.length, Math.floor((simulation.ticks / growthSpeed) ** 2)));
     const frontier = this.getFrontier(occupied);
     let count = liveCount;
 
@@ -819,8 +1270,8 @@ class CellularSpark {
       this.context.globalAlpha = 1;
     };
 
-    dot(Math.max(28, pitch), 0.28);
-    dot(Math.max(4, (pitch * this.settings.cellFill) / GRID), 0.14);
+    dot(pitch, 0.28);
+    dot((pitch * this.settings.cellFill) / GRID, 0.16);
   }
 
   private drawCells(time: number) {
@@ -832,48 +1283,32 @@ class CellularSpark {
       if (!this.cellSet.has(index)) continue;
       const age = time - bornAt;
       const [x, y] = this.cellToPosition(index);
-      const variant = index % this.cellTextures.length;
+      const spriteSet = this.tileSprites[index % this.tileSprites.length];
+      const color = this.cellLookup.get(index)?.color;
 
       if (age < revealMs) {
         const frame = Math.max(0, Math.min(7, Math.floor((age / revealMs) * 8)));
         this.context.globalAlpha = 0.46 + 0.54 * easeOutCubic(age / revealMs);
-        this.context.drawImage(
-          this.pixelTextures[variant][frame],
-          x - cellSize / 2,
-          y - cellSize / 2,
-          cellSize,
-          cellSize,
-        );
+        this.drawSprite(spriteSet.flip[frame], x, y, cellSize);
         this.context.globalAlpha = 1;
         continue;
       }
 
       const solidAlpha = easeInOut((age - revealMs) / (solidMs - revealMs));
       if (solidAlpha < 1) {
-        this.context.globalAlpha = 1 - solidAlpha;
-        this.context.drawImage(
-          this.pixelTextures[variant][7],
-          x - cellSize / 2,
-          y - cellSize / 2,
-          cellSize,
-          cellSize,
-        );
+        this.drawSprite(pickMipMap(spriteSet.full, cellSize * this.geometry.ratio), x, y, cellSize);
       }
-      this.context.globalAlpha = solidAlpha;
-      this.context.drawImage(
-        this.cellTextures[variant],
-        x - cellSize / 2,
-        y - cellSize / 2,
-        cellSize,
-        cellSize,
-      );
+      if (solidAlpha > 0) {
+        this.context.globalAlpha = solidAlpha;
+        this.drawSprite(color ? this.getTintedCell(color, index + 120) : spriteSet.solid, x, y, cellSize);
+      }
       this.context.globalAlpha = 1;
     }
   }
 
   private drawAgents(time: number) {
     const { cellSize } = this.geometry;
-    const size = cellSize * 1.3;
+    const size = cellSize * (this.presetKind === "capybara" ? 0.62 : 1.3);
     const moveMs = DEFAULT_MOVE_MS / this.settings.speed;
     const fadeMs = DEFAULT_AGENT_FADE_MS / this.settings.speed;
 
@@ -885,19 +1320,18 @@ class CellularSpark {
       const y = fromY + (toY - fromY) * move;
       const bornAlpha = easeOutCubic((time - agent.bornAt) / fadeMs);
       const dieAlpha = agent.dieAt ? 1 - easeOutCubic((time - agent.dieAt) / fadeMs) : 1;
-      const alpha = clamp(0.84 * bornAlpha * dieAlpha);
+      const alpha = clamp((this.presetKind === "capybara" ? 0.42 : 0.84) * bornAlpha * dieAlpha);
 
       if (alpha <= 0.01) continue;
       this.context.globalAlpha = alpha;
-      this.context.drawImage(
-        this.motifTexture,
-        x - size / 2,
-        y - size / 2,
-        size,
-        size,
-      );
+      this.drawSprite(pickMipMap(this.agentSprite, size * this.geometry.ratio), x, y, size);
       this.context.globalAlpha = 1;
     }
+  }
+
+  private drawSprite(sprite: CanvasImageSource | null, x: number, y: number, size: number) {
+    if (!sprite || size < 0.35) return;
+    this.context.drawImage(sprite, x - size / 2, y - size / 2, size, size);
   }
 
   private cellToPosition(index: number): [number, number] {
@@ -1083,7 +1517,7 @@ resetMask?.addEventListener("click", () => {
     logoUpload.value = "";
   }
   const count = spark.resetMask();
-  setStatus(`当前形状：Hero Spark，${count} 个格子`);
+  setStatus(`当前形状：卡皮巴拉，${count} 个格子`);
 });
 
 resetSettings?.addEventListener("click", () => {
@@ -1103,6 +1537,6 @@ resetSettings?.addEventListener("click", () => {
 });
 
 setDebugVisible(new URLSearchParams(window.location.search).get("debug") === "1");
-setStatus(`当前形状：Hero Spark，${spark.getCellCount()} 个格子`);
+setStatus(`当前形状：卡皮巴拉，${spark.getCellCount()} 个格子`);
 
 window.addEventListener("beforeunload", () => spark.destroy());
