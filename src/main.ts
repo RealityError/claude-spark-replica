@@ -10,11 +10,8 @@ const DEFAULT_AGENT_FADE_MS = 350;
 const REBASE_RECURSIVE_LAYER = 18;
 const SPRITE_SIZE = 608;
 const MASK_SAMPLE_SIZE = 152;
-const ZOOM_READY_EPSILON = 0.018;
-const ZOOM_VELOCITY_EPSILON = 0.025;
-const LOOP_PAUSE_MS = 220;
-const LOOP_MAX_WAIT_MS = 900;
-const CYCLE_CROSSFADE_MS = 260;
+const DEFAULT_LOOP_PAUSE_MS = 500;
+const DEFAULT_CYCLE_FADE_MS = 0;
 
 const CLAY_COLORS = ["#d97757", "#e08b6e", "#dd8263", "#e29478", "#d17a60", "#e6a085"];
 const SOLID_COLORS = ["#ce6c4c", "#c9694c", "#d17052", "#cb6b4e", "#d77a5d"];
@@ -82,6 +79,8 @@ type SparkSettings = {
   cellFill: number;
   dotAlpha: number;
   cameraDepth: number;
+  loopPause: number;
+  cycleFade: number;
   threshold: number;
   showDots: boolean;
   autoLoop: boolean;
@@ -96,9 +95,11 @@ const DEFAULT_SETTINGS: SparkSettings = {
   positionX: 0.66,
   positionY: 0.5,
   density: 0.95,
-  cellFill: 0.82,
+  cellFill: 0.78,
   dotAlpha: 0.86,
   cameraDepth: 0.78,
+  loopPause: DEFAULT_LOOP_PAUSE_MS,
+  cycleFade: DEFAULT_CYCLE_FADE_MS,
   threshold: 0.34,
   showDots: true,
   autoLoop: true,
@@ -1015,14 +1016,14 @@ class CellularSpark {
     return texture;
   }
 
-  private createSimulation(now: number, cycle: number, instantAgents = false): Simulation {
+  private createSimulation(now: number, cycle: number, instantAgents = false, seedLeadMs = 0): Simulation {
     return {
       cells: new Map(),
       agents: this.growthSeeds.map((seed) => ({
         index: seed,
         previousIndex: seed,
         since: now,
-        bornAt: instantAgents ? now - DEFAULT_AGENT_FADE_MS / this.settings.speed : now,
+        bornAt: instantAgents ? now - Math.max(seedLeadMs, DEFAULT_AGENT_FADE_MS / this.settings.speed) : now,
         dieAt: 0,
       })),
       lastTick: now,
@@ -1090,18 +1091,18 @@ class CellularSpark {
   private advance(time: number) {
     const simulation = this.simulation;
     const stepMs = DEFAULT_STEP_MS / this.settings.speed;
-    const loopPause = LOOP_PAUSE_MS / this.settings.speed;
-    const maxWait = LOOP_MAX_WAIT_MS / this.settings.speed;
+    const loopPause = this.settings.loopPause / this.settings.speed;
     const doneAge = simulation.doneAt ? time - simulation.doneAt : 0;
 
     if (
       simulation.doneAt &&
-      doneAge > loopPause &&
+      doneAge >= loopPause &&
       this.settings.cameraMotion &&
-      (this.isZoomSettled() || doneAge > maxWait)
+      this.settings.autoLoop
     ) {
-      this.snapZoomToTarget();
-      this.captureTransitionFrame(time);
+      if (this.settings.cycleFade > 0) {
+        this.captureTransitionFrame(time);
+      }
       this.advanceCycle(time);
       return;
     }
@@ -1171,7 +1172,7 @@ class CellularSpark {
       this.zoomPosition -= shift * unit;
     }
     this.rng = mulberry32((0xc1a0de + Math.floor(time) + nextCycle * 9011) >>> 0);
-    this.simulation = this.createSimulation(time, nextCycle, true);
+    this.simulation = this.createSimulation(time, nextCycle, true, this.settings.loopPause / this.settings.speed);
   }
 
   private updateRecursiveLens(time: number) {
@@ -1193,21 +1194,9 @@ class CellularSpark {
   private getZoomTarget() {
     if (!this.settings.cameraMotion) return 0;
     const progress = this.simulation.cells.size / this.reachableCount;
-    const completed = this.simulation.doneAt ? 1 : 0.34 * progress;
+    const phaseTarget = -0.04 + 0.34 * progress;
+    const completed = this.simulation.doneAt ? 1 : phaseTarget;
     return (this.simulation.cycle + completed) * zoomSpan(this.settings.cellFill);
-  }
-
-  private isZoomSettled() {
-    const target = this.getZoomTarget();
-    return (
-      Math.abs(target - this.zoomPosition) < ZOOM_READY_EPSILON &&
-      Math.abs(this.zoomVelocity) < ZOOM_VELOCITY_EPSILON
-    );
-  }
-
-  private snapZoomToTarget() {
-    this.zoomPosition = this.getZoomTarget();
-    this.zoomVelocity = 0;
   }
 
   private captureTransitionFrame(time: number) {
@@ -1287,7 +1276,7 @@ class CellularSpark {
 
   private drawTransition(time: number) {
     if (!this.transitionCanvas) return;
-    const progress = clamp((time - this.transitionStartedAt) / CYCLE_CROSSFADE_MS);
+    const progress = clamp((time - this.transitionStartedAt) / this.settings.cycleFade);
     const alpha = Math.pow(1 - progress, 2);
     if (alpha <= 0.01) {
       this.transitionCanvas = null;
@@ -1390,7 +1379,12 @@ class CellularSpark {
       const y = fromY + (toY - fromY) * move;
       const bornAlpha = easeOutCubic((time - agent.bornAt) / fadeMs);
       const dieAlpha = agent.dieAt ? 1 - easeOutCubic((time - agent.dieAt) / fadeMs) : 1;
-      const alpha = clamp((this.presetKind === "capybara" ? 0.68 : 0.84) * bornAlpha * dieAlpha);
+      const normalAlpha = this.presetKind === "capybara" ? 0.68 : 0.84;
+      const handoffBlend = agent.bornAt < agent.since
+        ? 1 - easeInOut((time - agent.since) / moveMs)
+        : 0;
+      const maxAlpha = normalAlpha + (1 - normalAlpha) * handoffBlend;
+      const alpha = clamp(maxAlpha * bornAlpha * dieAlpha);
 
       if (alpha <= 0.01) continue;
       this.context.globalAlpha = alpha;
@@ -1539,6 +1533,12 @@ bindRange("dot-alpha", formatPercent, (value) => {
 bindRange("camera-depth", formatPercent, (value) => {
   spark.updateSettings({ cameraDepth: value });
 });
+bindRange("loop-pause", (value) => `${Math.round(value)}ms`, (value) => {
+  spark.updateSettings({ loopPause: value });
+});
+bindRange("cycle-fade", (value) => `${Math.round(value)}ms`, (value) => {
+  spark.updateSettings({ cycleFade: value });
+});
 bindRange("threshold", formatPercent, (value) => {
   spark.updateSettings({ threshold: value });
   window.clearTimeout(thresholdTimer);
@@ -1599,6 +1599,8 @@ resetSettings?.addEventListener("click", () => {
   setRangeValue("cell-fill", DEFAULT_SETTINGS.cellFill);
   setRangeValue("dot-alpha", DEFAULT_SETTINGS.dotAlpha);
   setRangeValue("camera-depth", DEFAULT_SETTINGS.cameraDepth);
+  setRangeValue("loop-pause", DEFAULT_SETTINGS.loopPause);
+  setRangeValue("cycle-fade", DEFAULT_SETTINGS.cycleFade);
   setRangeValue("threshold", DEFAULT_SETTINGS.threshold);
   setCheckboxValue("dot-grid", DEFAULT_SETTINGS.showDots);
   setCheckboxValue("auto-loop", DEFAULT_SETTINGS.autoLoop);
